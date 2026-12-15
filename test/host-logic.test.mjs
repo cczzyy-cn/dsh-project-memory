@@ -17,11 +17,13 @@ import {
   createTouchState,
   indexBudgetFor,
   isInjectionStep,
+  parentTokenOf,
   resolveConfig,
   resolvePanelCwd,
   selectScopeCandidates,
   takePendingTouches,
   targetsOf,
+  visibleIndexSource,
 } from '../lib/host-logic.js'
 import { noteDigest } from '../lib/store.js'
 
@@ -184,6 +186,26 @@ describe('touch attribution', () => {
     assert.deepEqual(takePendingTouches(state, agent), ['C:/r/nested.ts'])
   })
 
+  it('reads the enclosing token from the 0.3 ToolCallParent object', () => {
+    assert.equal(parentTokenOf(undefined), undefined)
+    assert.equal(parentTokenOf(null), undefined)
+    assert.equal(parentTokenOf('bare-token'), 'bare-token')
+    assert.equal(parentTokenOf({ token: 'outer', host: undefined }), 'outer')
+
+    const state = createTouchState()
+    const agent = {}
+    applyToolResult(state, {
+      token: 'child',
+      parent: { token: 'outer', host: undefined },
+      agent,
+      succeeded: true,
+      path: 'C:/r/nested.ts',
+    })
+    assert.deepEqual(takePendingTouches(state, agent), [], 'nothing delivered while the parent is in flight')
+    applyToolResult(state, { token: 'outer', parent: undefined, agent, succeeded: true, path: undefined })
+    assert.deepEqual(takePendingTouches(state, agent), ['C:/r/nested.ts'])
+  })
+
   it('merges touches from several nested calls under one parent', () => {
     const state = createTouchState()
     const agent = {}
@@ -204,6 +226,61 @@ describe('touch attribution', () => {
     // what the first observation already delivered.
     applyToolResult(state, { token: 'outer', parent: undefined, agent, succeeded: true, path: undefined })
     assert.deepEqual(takePendingTouches(state, agent), [])
+  })
+})
+
+describe('visibleIndexSource', () => {
+  const kind = 'project-memory'
+  const indexSource = { kind, memoryForm: 'index', digest: 'abc' }
+
+  function agentWith(events, generation = 0) {
+    const agent = {
+      readCount: 0,
+      session: {
+        surface: { nodes: events.map((_, index) => index), replaceGeneration: generation },
+        async readEvents(from = 0, to = events.length) {
+          agent.readCount += 1
+          return events.slice(from, to)
+        },
+      },
+    }
+    return agent
+  }
+
+  it('prefers a claimed message without reading the session surface', async () => {
+    const agent = agentWith([])
+    const found = await visibleIndexSource(agent, [{ source: indexSource }], {}, kind)
+    assert.equal(found, indexSource)
+    assert.equal(agent.readCount, 0)
+  })
+
+  it('scans the surface once per replacement generation and reuses the cache', async () => {
+    const agent = agentWith([
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+      { type: 'user/message', data: { source: indexSource } },
+    ])
+    const state = {}
+    assert.equal(await visibleIndexSource(agent, [], state, kind), indexSource)
+    assert.equal(await visibleIndexSource(agent, [], state, kind), indexSource)
+    assert.equal(agent.readCount, 1, 'the second step reused the cached surface observation')
+
+    agent.session.surface.replaceGeneration = 1
+    assert.equal(await visibleIndexSource(agent, [], state, kind), indexSource)
+    assert.equal(agent.readCount, 2, 'a replacement generation forces a fresh scan')
+  })
+
+  it('recognizes the legacy form-tagged index source', async () => {
+    const legacy = { kind, form: 'index', digest: 'old' }
+    const agent = agentWith([{ type: 'user/message', data: { source: legacy } }])
+    assert.equal(await visibleIndexSource(agent, [], {}, kind), legacy)
+  })
+
+  it('returns undefined when the surface carries no index message', async () => {
+    const agent = agentWith([{ type: 'user/message', data: { source: { kind: 'user' } } }])
+    const state = {}
+    assert.equal(await visibleIndexSource(agent, [], state, kind), undefined)
+    assert.equal(await visibleIndexSource(agent, [], state, kind), undefined)
+    assert.equal(agent.readCount, 1)
   })
 })
 

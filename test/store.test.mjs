@@ -17,6 +17,7 @@ import {
   byteLength,
   createFsIo,
   escapeFraming,
+  findSecretLike,
   findProjectRoot,
   forgetMemory,
   globToRegExp,
@@ -24,6 +25,7 @@ import {
   INDEX_TAGS_MAX,
   indexLine,
   loadRecords,
+  loadRecordsCached,
   loadRecordsDetailed,
   matchesIndexSource,
   MEMORY_KINDS,
@@ -602,9 +604,11 @@ describe('scope-driven loading (L1)', () => {
   it('recognizes the index injection but not a scoped body', () => {
     const kind = 'project-memory'
     assert.equal(matchesIndexSource({ kind, form: 'index', digest: 'abc' }, kind), true)
+    assert.equal(matchesIndexSource({ kind, memoryForm: 'index', digest: 'abc' }, kind), true)
     // Scoped bodies share the kind but carry no digest; treating them as the
     // index would re-inject the index on every subsequent step.
     assert.equal(matchesIndexSource({ kind, form: 'scope', notes: ['a'] }, kind), false)
+    assert.equal(matchesIndexSource({ kind, memoryForm: 'scope', notes: ['a'] }, kind), false)
     assert.equal(matchesIndexSource({ kind: 'agent-instructions', form: 'index' }, kind), false)
     assert.equal(matchesIndexSource(undefined, kind), false)
   })
@@ -789,6 +793,52 @@ describe('storage medium (io)', () => {
       () => writeMemory(memory, { id: 'blocked', title: 'Blocked', kind: 'project', body: 'b' }, LIMITS, io),
       /FS_SANDBOX_DENIED/,
     )
+  })
+
+  it('passes the session sandbox policy to ctx.fs writes', async () => {
+    const policy = { mode: 'workspace-write', workspaceRoot: 'C:\\repo' }
+    let seen
+    const fileSystem = {
+      async resolve(path) {
+        return { targetKey: path, displayPath: path }
+      },
+      async writeText(target, content, expected, signal, sandboxPolicy) {
+        seen = { target, content, sandboxPolicy }
+      },
+    }
+    const io = createFsIo(fileSystem, 1024, policy)
+    await io.writeText('C:\\repo\\.dsh\\memory\\MEMORY.md', 'x')
+    assert.equal(seen.sandboxPolicy, policy, 'the per-call policy reaches the fs backend')
+  })
+
+  it('reuses records until the notes fingerprint changes', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const base = memoryIo()
+    await writeMemory(memory, { id: 'cached', title: 'Cached note', kind: 'project', body: 'body' }, LIMITS, base)
+    let fingerprint = 'first'
+    let reads = 0
+    const io = {
+      ...base,
+      async readText(path) {
+        reads += 1
+        return base.readText(path)
+      },
+      async fingerprint() {
+        return fingerprint
+      },
+    }
+    const cache = new Map()
+    const first = await loadRecordsCached(memory.root, io, cache)
+    const firstReads = reads
+    assert.deepEqual(first.records.map((record) => record.id), ['cached'])
+    const second = await loadRecordsCached(memory.root, io, cache)
+    assert.equal(second, first, 'an unchanged fingerprint returns the cached snapshot')
+    assert.equal(reads, firstReads, 'no note was re-read')
+
+    fingerprint = 'second'
+    await loadRecordsCached(memory.root, io, cache)
+    assert.ok(reads > firstReads, 'a changed fingerprint forces a fresh scan')
   })
 
   it('appends a journal over a medium with no append primitive', async () => {
@@ -1244,5 +1294,29 @@ describe('global tier', () => {
 
   it('orders the tiers most specific first, for callers that iterate them', () => {
     assert.deepEqual(MEMORY_TIERS, ['repo', 'global'])
+  })
+})
+
+describe('credential guard', () => {
+  it('recognizes common credential shapes and ignores ordinary prose', () => {
+    assert.equal(findSecretLike('token: ghp_abcdefghijklmnopqrstuvwxyz0123456789'), 'GitHub token')
+    assert.equal(findSecretLike('use sk-abcdefghijklmnopqrstuvwxyz012345'), 'API key')
+    assert.equal(findSecretLike('-----BEGIN OPENSSH PRIVATE KEY-----'), 'private key')
+    assert.equal(findSecretLike('The API key lives in the credential store, not here.'), undefined)
+  })
+
+  it('refuses to write a memory that appears to contain a secret', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    await assert.rejects(
+      () => writeMemory(memory, {
+        id: 'leaked-token',
+        title: 'Deploy token',
+        kind: 'reference',
+        body: 'The deploy token is sk-abcdefghijklmnopqrstuvwxyz012345',
+      }, LIMITS),
+      /refusing to store a suspected API key/,
+    )
+    assert.deepEqual(await loadRecords(memory.root), [], 'the rejected write left no trace')
   })
 })

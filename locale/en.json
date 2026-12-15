@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Project memory",
+    "description": "Durable agent-written memory for DeepSeek Harness. The memory_write, memory_recall, memory_forget, and memory_stats tools keep notes scoped to a repository or exact workspace directory, plus a global tier shared by every repository. An index is injected into each session, and the Memory button in the composer browses and archives entries. Choose storage (home or repo), identity, and byte budgets in the project-memory row. Repository storage is written through the session's sandboxed filesystem; home storage lives under $DSH_HOME. Credentials are refused, and writing to the global tier requires explicit confirmation.",
+    "detail": "docs/DETAIL.md"
+  }
+}

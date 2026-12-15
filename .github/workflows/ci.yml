@@ -36,14 +36,26 @@ jobs:
       # Bump together with the DSH runtime this release should load on. The
       # plugin's engines.dsh is checked against exactly this version using the
       # same evaluator DSH runs at boot.
-      DSH_VERSION: 0.2.1-rc.2
+      DSH_VERSION: 0.3.0-rc.2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.3
       # tools/compat is its own package on purpose: the repository root declares
       # DSH packages as host-supplied peers, and npm would try to install them
       # there and then disagree with app-boot's exact requirement.
       - run: npm --prefix tools/compat install --no-package-lock --no-save @deepseek-ai/dsh-app-boot@$DSH_VERSION
       - run: node tools/compat/check.mjs
+      - run: node tools/compat/contracts.mjs
+
+  typecheck:
+    name: TypeScript check (pure modules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - run: npm --prefix tools/typecheck install --no-package-lock
+      - run: npm run typecheck

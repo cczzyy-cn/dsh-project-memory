@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "项目记忆",
+    "description": "给 DeepSeek Harness 的持久化 agent 记忆。memory_write、memory_recall、memory_forget 与 memory_stats 工具把笔记限定在仓库或精确工作区目录下，另有一层跨仓库共享的全局记忆。每个会话会注入索引，输入框旁的「记忆」按钮可以浏览和归档条目。在 project-memory 配置行里设置 storage（home 或 repo）、identity 与字节预算。repo 模式通过会话的沙箱文件系统写入；home 模式存放在 $DSH_HOME。凭据会被拒绝写入，写全局层需要显式确认。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

@@ -7,14 +7,20 @@ DSH 已经会把**人写的**项目规则（`AGENTS.md` / `CLAUDE.md` 链）注�
 
 > 打个比方：规则文件是**宪法**，项目记忆是**判例**。
 
+**当前版本**：[v0.11.0](https://github.com/cczzyy-cn/dsh-project-memory/releases/tag/v0.11.0) · 面向 DSH 0.4.x（验证运行时 `0.4.0-rc.1`）· 199 个纯 Node 测试。
+
 ## 为什么需要它
 
 | 问题 | 本插件的回答 |
 |---|---|
 | 用户第二次纠正同一件事，第三次还要再说一遍 | `memory_write` 把它沉淀下来，下次会话自动带上索引 |
 | 架构说明、文件布局这类信息记下来纯属浪费 token | 工具描述明确禁止记录"搜代码就能得到"的内容 |
-| 全量注入记忆会吃掉上下文 | **只注入索引**（默认 2 KB），正文按需 `memory_recall` |
+| 全量注入记忆会吃掉上下文 | **常驻只注入索引**（仓库默认 2 KB、全局 1.5 KB）和少量最近会话标题，正文按需 `memory_recall` |
 | 同名工具互相打架 | 与 `dsh-agent-instructions` 严格分工：**不读也不重复注入** AGENTS.md |
+| 过时或可疑的旧经验被反复当真 | `origin` / `confidence` / `reviewAfter` / `expiresAt` + `memory_feedback`，索引显式标 `[stale]`、`[low-confidence]` |
+| 索引满了只能手工合并，容易丢信息 | `memory_consolidate`：先写合并结果，再归档并墓碑化来源，`supersedes` 留痕 |
+| 自动化子会话刷屏，找不到真正做过的会话 | `session_recall` 默认隐藏子会话与 assistant-only 会话，按需 `includeAutomated: true` |
+| SSH/远端工作区不能用仓库记忆 | `storage: repo` 走 `ctx.execHosts` / `ExecHostFiles`，沙箱策略映射到目标主机 |
 
 ## 安装
 
@@ -38,6 +44,8 @@ DSH 启动时只检查这个范围；没有 `engines.dsh` 时才会逐一比对 
 守住这条声明，当前验证的运行时是 `0.4.0-rc.1`。
 
 ## 0.11.0 更新（记忆质量、合并与远程 repo）
+
+发布页：[dsh-project-memory 0.11.0](https://github.com/cczzyy-cn/dsh-project-memory/releases/tag/v0.11.0) · 对比：[v0.9.0…v0.11.0](https://github.com/cczzyy-cn/dsh-project-memory/compare/v0.9.0...v0.11.0)
 
 - **索引更省**：`memory_write` 新增 `indexTitle`（≤60 字）作为常驻索引短标签；没有短标签的旧笔记
   自动把标题截到 60 字以内。全局索引默认预算从 1024 提到 **1536 字节**。
@@ -78,7 +86,7 @@ DSH 启动时只检查这个范围；没有 `engines.dsh` 时才会逐一比对 
   「记忆」按钮正常显示。
 - 0.4 把会话内容搜索移到 `ctx.sessionSearch`、把工作区存储升到 v3；本插件不依赖这两条
   被改动的接口，列表、标题和正文仍经 `ctx.sessionQuery` 获取，记忆范围仍按
-  `session.header.cwd` 解析。
+  `session.header.cwd` 解析（0.11 起优先读取 `workingDirectory.get(session)` / 执行主机投影）。
 - `compatibility` CI 与 `tools/compat` 的 DSH 版本同步到 `0.4.0-rc.1`
   （`@deepseek-ai/schemastery` 同步到 3.21.0）。
 
@@ -275,8 +283,12 @@ $DSH_HOME/memory/                            # global 层：一份，所有仓�
   只有 stale / low-confidence 时才追加 `[stale]` / `[low-confidence]` 标记，普通行不变。
   `memory_stats` 会列出最长 3 行，方便先压缩最贵的条目。
 
-实测（真实记忆库）：每行 **209 → 132 字节（省 37%）**，4 KB 预算下容量从 19 条涨到 **30 条**；
-仓库层 236 → 144 字节，容量 17 → 28 条。压缩只改渲染，`notes/` 里的正文一字未动。
+早期压缩实测（v0.8，真实记忆库）：去掉 markdown 链接与日期后，每行 **209 → 132 字节（省 37%）**，
+仓库层 236 → 144 字节。压缩只改渲染，`notes/` 里的正文一字未动。
+
+0.11 升级后同一台机器的实测：全局 5 条记忆的索引从 **876/1024 B（85.5%）** 降到
+**863/1536 B（56.2%）**（标题自动截断 + 预算放宽）；仓库层 2 条为 **333/2048 B（16.3%）**。
+`memory_stats` 可直接查看当前库的预算、最长 3 行、stale 与 low-confidence 条目。
 
 ### 两种存储介质，跨在沙箱边界两侧
 
@@ -285,12 +297,12 @@ $DSH_HOME/memory/                            # global 层：一份，所有仓�
 | | `storage: home`（默认） | `storage: repo` |
 |---|---|---|
 | 位置 | `$DSH_HOME/projects/<key>/memory/` | `<仓库>/.dsh/memory/` |
-| 写入途径 | 宿主机文件系统 | **`ctx.fs`** |
+| 写入途径 | 宿主机文件系统 | 本地 **`ctx.fs`**；执行主机 **`ExecHostFiles`** |
 | 受会话沙箱约束 | 否——路径由插件解析，模型无法指定 | **是**——`read-only` 会拒绝写入 |
 | 与 DSH 自身的关系 | 与会话持久化、`ctx.storage` 同级（宿主应用状态） | 与文件工具同级（模型可见的仓库变更） |
 | 团队共享 | 否（机器本地） | 是（可进版本控制） |
 
-`repo` 模式下插件把当前会话的 `sandboxPolicy` 作为 `ctx.fs.writeText` 的 per-call 策略传入：
+`repo` 模式下（本地会话）插件把当前会话的 `sandboxPolicy` 作为 `ctx.fs.writeText` 的 per-call 策略传入：
 `read-only` 会话调用 `memory_write` 会收到 `file access denied under read-only mode`，且
 **不会产生任何文件**；`workspace-write` 受工作区边界约束；`danger-full-access` 不限制。
 面板触发的 repo 归档在能找到 live Session 时使用该会话的策略。
@@ -303,7 +315,7 @@ $DSH_HOME/memory/                            # global 层：一份，所有仓�
 远端 `.git` 若是指向主仓库的 worktree 文件，暂不解析其 `gitdir:`；已关闭的远端会话没有 live
 host 投影，面板只能回退到记录的本地路径（此时建议用 `home` 或重新打开会话）。
 
-若 `storage: repo` 但组合里**没有挂载 `ctx.fs`**，插件会**拒绝写入**并给出明确错误，
+若 `storage: repo` 的本地会话组合里**没有挂载 `ctx.fs`**，插件会**拒绝写入**并给出明确错误，
 而不是退回宿主机文件系统静默绕过沙箱（读取仍可用，所以召回与注入不受影响）。
 
 ## 注入行为
@@ -314,7 +326,8 @@ host 投影，面板只能回退到记录的本地路径（此时建议用 `home
 | 后续步骤 | 索引未变则**不重复注入**（digest 比对） |
 | 记忆被改动后 | 下一步注入更新后的索引 |
 | 索引接近预算（>80%） | 索引里附带 `N/M bytes` 预警，**不必等到写入被拒**才知道该合并 |
-| 没有任何记忆 | **零 token 增量**（直接返回，不产生消息） |
+| 没有任何记忆，也没有可展示的最近会话 | **零 token 增量**（直接返回，不产生消息） |
+| 索引含 `[stale]` / `[low-confidence]` | 自动附带标记图例，提醒先验证再依赖 |
 | 非 git 目录 | 退化为按 cwd 归一 |
 
 注入顺序实测为：用户消息 → `agent-instructions` → `project-memory` → runtime-context，各一次。

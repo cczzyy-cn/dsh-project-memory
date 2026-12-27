@@ -5,6 +5,12 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      dsh_version:
+        description: 'Optional DSH rc/version to test instead of 0.4.0-rc.1'
+        required: false
+        default: '0.4.0-rc.1'
 
 jobs:
   test:
@@ -33,10 +39,9 @@ jobs:
     name: DSH compatibility
     runs-on: ubuntu-latest
     env:
-      # Bump together with the DSH runtime this release should load on. The
-      # plugin's engines.dsh is checked against exactly this version using the
-      # same evaluator DSH runs at boot.
-      DSH_VERSION: 0.3.0-rc.2
+      # Bump together with the DSH runtime this release should load on. A new
+      # rc can be tried without editing the workflow through workflow_dispatch.
+      DSH_VERSION: ${{ inputs.dsh_version || '0.4.0-rc.1' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -45,7 +50,14 @@ jobs:
       # tools/compat is its own package on purpose: the repository root declares
       # DSH packages as host-supplied peers, and npm would try to install them
       # there and then disagree with app-boot's exact requirement.
-      - run: npm --prefix tools/compat install --no-package-lock --no-save @deepseek-ai/dsh-app-boot@$DSH_VERSION
+      - run: >-
+          npm --prefix tools/compat install --no-package-lock --no-save
+          @deepseek-ai/dsh-app-boot@$DSH_VERSION
+          @deepseek-ai/dsh-home-paths@$DSH_VERSION
+          @deepseek-ai/dsh-llm@$DSH_VERSION
+          @deepseek-ai/dsh-tools@$DSH_VERSION
+          @deepseek-ai/dsh-fs-exec-host@$DSH_VERSION
+          @deepseek-ai/dsh-sandbox@$DSH_VERSION
       - run: node tools/compat/check.mjs
       - run: node tools/compat/contracts.mjs
 

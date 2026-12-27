@@ -13,7 +13,9 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import {
+  assistantLabelFromSurface,
   defaultStamp,
+  isSubagentSession,
   labelFromSurface,
   outlineSession,
   renderRecentSessions,
@@ -319,5 +321,41 @@ describe('labelFromSurface', () => {
 
   it('accepts a bare event array too', () => {
     assert.equal(labelFromSurface([user('bare array')]), 'bare array')
+  })
+})
+
+describe('automated session filtering and fallback labels', () => {
+  it('recognizes subagent headers by origin or delegation depth', () => {
+    assert.equal(isSubagentSession({ header: { origin: 'subagent' } }), true)
+    assert.equal(isSubagentSession({ header: { delegationDepth: 2 } }), true)
+    assert.equal(isSubagentSession({ header: { origin: 'side', delegationDepth: 0 } }), false)
+    assert.equal(isSubagentSession(session('plain', REPO, 1)), false)
+  })
+
+  it('hides subagents by default and includes them on request', () => {
+    const corpus = [
+      session('human', REPO, 3000),
+      { header: { id: 'child', cwd: REPO, createdAt: 2000, isSeeded: false, origin: 'subagent', delegationDepth: 1 }, live: false, persisted: true },
+      { header: { id: 'deep', cwd: REPO, createdAt: 2500, isSeeded: false, delegationDepth: 2 }, live: false, persisted: true },
+    ]
+    assert.deepEqual(selectRecentSessions({ sessions: corpus, repositoryRoot: REPO }).map((entry) => entry.id), ['human'])
+    assert.deepEqual(selectRecentSessions({ sessions: corpus, repositoryRoot: REPO, includeSubagents: true }).map((entry) => entry.id), ['human', 'deep', 'child'])
+  })
+
+  it('can label an assistant-only session when automated sessions are requested', () => {
+    const surface = {
+      events: [{
+        type: 'assistant/message',
+        data: { message: { source: { kind: 'model' }, content: [{ type: 'text', text: 'Summarised the whiteboard result' }] } },
+      }],
+    }
+    assert.equal(labelFromSurface(surface), undefined, 'the normal human label stays undefined')
+    assert.equal(assistantLabelFromSurface(surface), 'Summarised the whiteboard result')
+    assert.equal(assistantLabelFromSurface({
+      events: [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'only human' }] } }],
+    }), undefined)
+    assert.ok(assistantLabelFromSurface({
+      events: [{ type: 'assistant/message', data: { message: { source: { kind: 'model' }, content: [{ type: 'text', text: 'z'.repeat(500) }] } } }],
+    }).length <= 60)
   })
 })

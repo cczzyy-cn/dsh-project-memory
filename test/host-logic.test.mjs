@@ -57,7 +57,7 @@ describe('resolveConfig', () => {
     assert.equal(resolved.scopeNotesPerStep, 3)
     assert.deepEqual(resolved.projectRootMarkers, ['.git'])
     assert.equal(resolved.globalEnabled, true)
-    assert.equal(resolved.globalIndexMaxBytes, 1024)
+    assert.equal(resolved.globalIndexMaxBytes, 1536)
     assert.equal(resolved.dshHome, '/home/dsh')
   })
 

@@ -15,32 +15,45 @@ import { after, before, describe, it } from 'node:test'
 import {
   appendJournal,
   byteLength,
+  consolidateMemories,
   createFsIo,
+  effectiveStatus,
   escapeFraming,
+  feedbackMemory,
   findSecretLike,
   findProjectRoot,
   forgetMemory,
   globToRegExp,
   indexDigest,
   INDEX_TAGS_MAX,
+  INDEX_TITLE_MAX_CHARS,
   indexLine,
   loadRecords,
   loadRecordsCached,
   loadRecordsDetailed,
+  loadUsage,
   matchesIndexSource,
+  memoryRecencyBoost,
   MEMORY_KINDS,
   MEMORY_TIERS,
   nodeIo,
   normalizeId,
+  normalizeConfidence,
+  normalizeIndexTitle,
   normalizeKind,
+  normalizeOrigin,
   normalizeScope,
   normalizeTags,
+  normalizeTimestamp,
   noteDigest,
   parseNote,
   projectKey,
   queryTerms,
   recallAcrossTiers,
   recallMemory,
+  recordFeedbackUsage,
+  recordRecallUsage,
+  recordVerificationUsage,
   relativeScopePath,
   renderEntry,
   renderIndex,
@@ -53,8 +66,10 @@ import {
   searchRecords,
   selectScopedRecords,
   serializeNote,
+  similarMemories,
   scopeMatches,
   syncIndex,
+  USAGE_FILE,
   writeMemory,
 } from '../lib/store.js'
 
@@ -733,7 +748,7 @@ describe('storage medium (io)', () => {
     const io = memoryIo()
 
     await writeMemory(memory, { id: 'via-io', title: 'Written over io', kind: 'project', body: 'hello' }, LIMITS, io)
-    assert.equal(io.files.size, 3, 'note, index and journal all went through io')
+    assert.equal(io.files.size, 4, 'note, index, journal and usage sidecar all went through io')
 
     const recalled = await recallMemory(memory, { query: 'hello' }, LIMITS, io)
     assert.match(recalled, /Written over io/)
@@ -1318,5 +1333,277 @@ describe('credential guard', () => {
       /refusing to store a suspected API key/,
     )
     assert.deepEqual(await loadRecords(memory.root), [], 'the rejected write left no trace')
+  })
+})
+
+describe('provenance, freshness and index pressure', () => {
+  const base = {
+    id: 'sample',
+    title: 'A very long descriptive title that would waste most of a small global index if it were repeated verbatim on every line',
+    kind: 'pitfall',
+    scope: '',
+    tags: ['ops', 'deploy', 'extra'],
+    created: '2026-10-01T00:00:00.000Z',
+    modified: '2026-10-02T00:00:00.000Z',
+    source: 'session-1',
+    body: 'body',
+  }
+
+  it('clips the fallback title and prefers an explicit short indexTitle', () => {
+    const fallback = indexLine(base)
+    assert.ok(fallback.includes('… · pitfall'), 'long titles are clipped with an ellipsis')
+    assert.ok(Array.from(fallback).length < 150, 'one entry stays compact')
+    const explicit = indexLine({ ...base, indexTitle: 'Deploy uses the proxy' })
+    assert.match(explicit, /— Deploy uses the proxy · pitfall/)
+    assert.ok(!explicit.includes('descriptive title'))
+  })
+
+  it('validates indexTitle, origin, confidence and timestamps', () => {
+    assert.equal(normalizeIndexTitle('  Short   label '), 'Short label')
+    assert.throws(() => normalizeIndexTitle('x'.repeat(INDEX_TITLE_MAX_CHARS + 1)), /indexTitle exceeds/)
+    assert.equal(normalizeOrigin(undefined), 'agent-observed')
+    assert.equal(normalizeOrigin('USER-CONFIRMED'), 'user-confirmed')
+    assert.throws(() => normalizeOrigin('unknown'), /origin must be/)
+    assert.equal(normalizeConfidence(undefined, 'user-confirmed'), 'high')
+    assert.equal(normalizeConfidence(undefined, 'agent-observed'), 'medium')
+    assert.throws(() => normalizeConfidence('certain'), /confidence must be/)
+    assert.equal(normalizeTimestamp('2026-12-31', 'reviewAfter'), '2026-12-31T00:00:00.000Z')
+    assert.equal(normalizeTimestamp('', 'reviewAfter'), '')
+    assert.throws(() => normalizeTimestamp('not-a-date', 'expiresAt'), /expiresAt must be an ISO/)
+  })
+
+  it('round-trips the new fields and still reads old notes', () => {
+    const record = {
+      ...base,
+      id: 'new-fields',
+      indexTitle: 'Short label',
+      origin: 'user-confirmed',
+      confidence: 'high',
+      reviewAfter: '2027-01-01T00:00:00.000Z',
+      expiresAt: '2027-02-01T00:00:00.000Z',
+      supersedes: ['old-a', 'old-b'],
+    }
+    const parsed = parseNote(serializeNote(record), 'fallback')
+    for (const key of ['indexTitle', 'origin', 'confidence', 'reviewAfter', 'expiresAt', 'supersedes']) {
+      assert.deepEqual(parsed[key], record[key], key)
+    }
+    const old = parseNote('---\nid: legacy\ntitle: Legacy\nkind: project\ntags: []\n---\n\nold body\n', 'legacy')
+    assert.equal(old.origin, 'unknown')
+    assert.equal(old.confidence, 'medium')
+    assert.equal(old.indexTitle, '')
+    assert.deepEqual(old.supersedes, [])
+  })
+
+  it('marks stale and low-confidence entries without changing the base line format', () => {
+    const now = Date.parse('2027-01-15T00:00:00.000Z')
+    const due = { ...base, id: 'due', reviewAfter: '2027-01-01T00:00:00.000Z', confidence: 'low' }
+    const status = effectiveStatus(due, { now })
+    assert.equal(status.stale, true)
+    assert.deepEqual(status.reasons, ['review-due'])
+    assert.equal(status.lowConfidence, true)
+    const line = indexLine(due, { now })
+    assert.match(line, /\[stale\] \[low-confidence\]$/)
+    const expired = effectiveStatus({ ...base, expiresAt: '2027-01-01T00:00:00.000Z' }, { now })
+    assert.deepEqual(expired.reasons, ['expired'])
+    const flagged = effectiveStatus(base, { now, usage: { flaggedStale: true } })
+    assert.deepEqual(flagged.reasons, ['flagged-stale'])
+    const injection = renderInjection(renderIndex([due], 2048, { now }))
+    assert.match(injection, /Memory markers: \[stale\]/)
+  })
+
+  it('keeps short labels, provenance and review dates when rewriting by id', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const now = Date.parse('2026-12-01T00:00:00.000Z')
+    const limits = { ...LIMITS, now }
+    await writeMemory(memory, {
+      id: 'confirmed', title: 'Long full title for the entry', indexTitle: 'Confirmed label',
+      kind: 'feedback', body: 'v1', origin: 'user-confirmed', confidence: 'high',
+      reviewAfter: '2027-01-01', expiresAt: '2027-02-01',
+    }, limits)
+    let [record] = await loadRecords(memory.root)
+    assert.equal(record.origin, 'user-confirmed')
+    assert.equal(record.confidence, 'high')
+    assert.equal(record.indexTitle, 'Confirmed label')
+    assert.match(await readFile(join(memory.root, 'MEMORY.md'), 'utf8'), /— Confirmed label · feedback/)
+
+    await writeMemory(memory, { id: 'confirmed', title: 'Long full title changed', kind: 'feedback', body: 'v2' }, { ...limits, now: now + 1000 })
+    ;[record] = await loadRecords(memory.root)
+    assert.equal(record.indexTitle, 'Confirmed label', 'omitted optional fields survive an update')
+    assert.equal(record.origin, 'user-confirmed')
+    assert.equal(record.confidence, 'high')
+    assert.equal(record.reviewAfter, '2027-01-01T00:00:00.000Z')
+    assert.equal(record.body, 'v2')
+  })
+})
+
+describe('feedback and recall signals', () => {
+  it('weights recency and feedback without letting them dominate keywords', () => {
+    const now = Date.parse('2026-12-20T00:00:00.000Z')
+    const fresh = memoryRecencyBoost({ modified: '2026-12-19T00:00:00.000Z' }, undefined, now)
+    const old = memoryRecencyBoost({ modified: '2025-01-01T00:00:00.000Z' }, undefined, now)
+    assert.ok(fresh > old)
+    const helpful = memoryRecencyBoost({ modified: '2025-01-01T00:00:00.000Z' }, { lastVerifiedAt: '2026-12-19T00:00:00.000Z', helpfulCount: 5 }, now)
+    assert.ok(helpful > old + 10)
+    const stale = memoryRecencyBoost({ modified: '2026-12-19T00:00:00.000Z' }, { flaggedStale: true, staleReports: 2 }, now)
+    assert.ok(stale < fresh - 20)
+  })
+
+  it('uses feedback as a tie-breaker between equally matching memories', () => {
+    const now = Date.parse('2026-12-20T00:00:00.000Z')
+    const records = [
+      { id: 'recent', title: 'Deploy notes', kind: 'project', scope: '', tags: [], body: 'use the proxy for deploy', modified: '2026-12-15T00:00:00.000Z', created: '', source: 't' },
+      { id: 'proven', title: 'Deploy notes', kind: 'project', scope: '', tags: [], body: 'use the proxy for deploy', modified: '2025-01-01T00:00:00.000Z', created: '', source: 't' },
+    ]
+    const baseline = searchRecords(records, { query: 'deploy proxy' }, 5, { usage: {}, now })
+    assert.equal(baseline[0].id, 'recent')
+    const usage = { proven: { lastVerifiedAt: '2026-12-19T00:00:00.000Z', helpfulCount: 4 } }
+    const withFeedback = searchRecords(records, { query: 'deploy proxy' }, 5, { usage, now })
+    assert.equal(withFeedback[0].id, 'proven')
+    const staleUsage = { recent: { flaggedStale: true, staleReports: 3 } }
+    const demoted = searchRecords(records, { query: 'deploy proxy' }, 5, { usage: staleUsage, now })
+    assert.equal(demoted[0].id, 'proven')
+  })
+
+  it('records helpful and stale feedback, and a rewrite clears stale flags', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const limits = { ...LIMITS, now: Date.parse('2026-12-01T00:00:00.000Z') }
+    await writeMemory(memory, { id: 'tip', title: 'Tip', kind: 'pitfall', body: 'try turning it off and on' }, limits)
+    await feedbackMemory(memory, { id: 'tip', rating: 'helpful', reason: 'worked' }, limits)
+    let usage = await loadUsage(memory.root)
+    assert.equal(usage.entries.tip.helpfulCount, 1)
+    assert.equal(usage.entries.tip.flaggedStale, false)
+    await feedbackMemory(memory, { id: 'tip', rating: 'stale', reason: 'outdated' }, limits)
+    usage = await loadUsage(memory.root)
+    assert.equal(usage.entries.tip.staleReports, 1)
+    assert.equal(usage.entries.tip.flaggedStale, true)
+    assert.match(await readFile(join(memory.root, 'MEMORY.md'), 'utf8'), /tip .*\[stale\]/)
+    assert.match(await feedbackMemory(memory, { id: 'tip', rating: 'helpful' }, limits), /re-verified/)
+    usage = await loadUsage(memory.root)
+    assert.equal(usage.entries.tip.flaggedStale, false)
+    assert.equal(usage.entries.tip.staleReports, 0)
+    assert.equal(usage.entries.tip.helpfulCount, 2)
+    await feedbackMemory(memory, { id: 'tip', rating: 'stale' }, limits)
+    await writeMemory(memory, { id: 'tip', title: 'Tip', kind: 'pitfall', body: 'new verified method' }, { ...limits, now: limits.now + 1000 })
+    usage = await loadUsage(memory.root)
+    assert.equal(usage.entries.tip.flaggedStale, false)
+    assert.equal(usage.entries.tip.staleReports, 0)
+    assert.doesNotMatch(await readFile(join(memory.root, 'MEMORY.md'), 'utf8'), /\[stale\]/)
+    await assert.rejects(() => feedbackMemory(memory, { id: 'ghost', rating: 'stale' }, limits), /no memory named "ghost"/)
+    await assert.rejects(() => feedbackMemory(memory, { id: 'tip', rating: 'meh' }, limits), /rating must be helpful or stale/)
+  })
+
+  it('counts recalls in the sidecar and tolerates a read-only medium', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const limits = { ...LIMITS, now: Date.parse('2026-12-01T00:00:00.000Z') }
+    await writeMemory(memory, { id: 'alpha', title: 'Alpha note', kind: 'project', body: 'alpha fact' }, limits)
+    await recallMemory(memory, { query: 'alpha' }, limits)
+    let usage = await loadUsage(memory.root)
+    assert.equal(usage.entries.alpha.recallCount, 1)
+    assert.equal(usage.entries.alpha.lastRecalledAt, '2026-12-01T00:00:00.000Z')
+    await recallMemory(memory, { query: 'alpha' }, { ...limits, now: limits.now + 60000 })
+    usage = await loadUsage(memory.root)
+    assert.equal(usage.entries.alpha.recallCount, 2)
+    assert.equal(await recordRecallUsage(memory.root, [], nodeIo, limits.now), false)
+    assert.equal(await recordVerificationUsage(memory.root, 'alpha', nodeIo, limits.now + 1000), true)
+    assert.equal((await loadUsage(memory.root)).entries.alpha.recallCount, 2, 'verification preserves recall counts')
+    assert.equal(await recordFeedbackUsage(memory.root, 'alpha', 'helpful', 'good', nodeIo, limits.now + 2000), true)
+    assert.equal((await loadUsage(memory.root)).entries.alpha.helpfulCount, 1)
+    assert.equal(JSON.parse(await readFile(join(memory.root, USAGE_FILE), 'utf8')).version, 1)
+    // A medium that cannot write still serves recall: recording is best-effort.
+    const readOnlyIo = { ...nodeIo, writeText: async () => { throw new Error('FS_SANDBOX_DENIED') } }
+    assert.match(await recallMemory(memory, { query: 'alpha' }, limits, readOnlyIo), /alpha fact/)
+  })
+})
+
+describe('memory consolidation', () => {
+  it('writes the merged memory, archives sources and records provenance', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const limits = { ...LIMITS, now: Date.parse('2026-12-01T00:00:00.000Z') }
+    await writeMemory(memory, { id: 'old-a', title: 'Old A', kind: 'project', body: 'fact A', tags: ['one'] }, limits)
+    await writeMemory(memory, { id: 'old-b', title: 'Old B', kind: 'project', body: 'fact B', tags: ['two'] }, limits)
+    await writeMemory(memory, { id: 'keep', title: 'Keep', kind: 'project', body: 'unrelated' }, limits)
+    const result = await consolidateMemories(memory, {
+      ids: ['old-a', 'old-b'], into: 'merged-ab', title: 'Merged A and B', indexTitle: 'A + B',
+      kind: 'project', body: 'fact A and fact B', tags: ['one', 'two'], origin: 'agent-observed',
+    }, limits)
+    assert.match(result, /Consolidated 2 memories/)
+    const records = await loadRecords(memory.root)
+    assert.deepEqual(records.map((record) => record.id).sort(), ['keep', 'merged-ab'])
+    const merged = records.find((record) => record.id === 'merged-ab')
+    assert.deepEqual(merged.supersedes, ['old-a', 'old-b'])
+    assert.equal(merged.origin, 'agent-observed')
+    const index = await readFile(join(memory.root, 'MEMORY.md'), 'utf8')
+    assert.match(index, /merged-ab — A \+ B/)
+    assert.doesNotMatch(index, /old-a|old-b/)
+    const archive = await readdir(join(memory.root, 'archive'))
+    assert.equal(archive.length, 2)
+    const archivedText = await Promise.all(archive.map((name) => readFile(join(memory.root, 'archive', name), 'utf8')))
+    assert.ok(archivedText.some((text) => text.includes('fact A') && text.includes('consolidated into: merged-ab')))
+    assert.ok(archivedText.some((text) => text.includes('fact B')))
+    const tombA = await readFile(join(memory.root, 'notes', 'old-a.md'), 'utf8')
+    assert.match(tombA, /archived: true/)
+    assert.match(tombA, /Consolidated into: merged-ab/)
+    const usage = await loadUsage(memory.root)
+    assert.equal(usage.entries['old-a'], undefined)
+    assert.ok(usage.entries['merged-ab'].lastVerifiedAt)
+    assert.match(await recallMemory(memory, { id: 'merged-ab' }, limits), /supersedes: old-a, old-b/)
+  })
+
+  it('updates in place when into is one of ids and refuses unsafe merges', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const limits = { ...LIMITS, now: Date.parse('2026-12-01T00:00:00.000Z') }
+    await writeMemory(memory, { id: 'a', title: 'A', kind: 'project', body: 'a' }, limits)
+    await writeMemory(memory, { id: 'b', title: 'B', kind: 'project', body: 'b' }, limits)
+    await writeMemory(memory, { id: 'other', title: 'Other', kind: 'project', body: 'other' }, limits)
+    await assert.rejects(() => consolidateMemories(memory, { ids: ['a'], into: 'x', title: 'X', kind: 'project', body: 'x' }, limits), /at least two/)
+    await assert.rejects(() => consolidateMemories(memory, { ids: ['a', 'missing'], into: 'x', title: 'X', kind: 'project', body: 'x' }, limits), /no memory named "missing"/)
+    await assert.rejects(() => consolidateMemories(memory, { ids: ['a', 'b'], into: 'other', title: 'X', kind: 'project', body: 'x' }, limits), /already exists and is not in ids/)
+    await consolidateMemories(memory, { ids: ['a', 'b'], into: 'a', title: 'A merged', kind: 'project', body: 'a plus b' }, limits)
+    const records = await loadRecords(memory.root)
+    assert.deepEqual(records.map((record) => record.id).sort(), ['a', 'other'])
+    assert.deepEqual(records.find((record) => record.id === 'a').supersedes, ['b'])
+    assert.match(await readFile(join(memory.root, 'archive', (await readdir(join(memory.root, 'archive')))[0]), 'utf8'), /consolidated into: a/)
+  })
+
+  it('refuses an overflowing consolidation before touching any note', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const tiny = { ...LIMITS, indexMaxBytes: 55, now: Date.parse('2026-12-01T00:00:00.000Z') }
+    await writeMemory(memory, { id: 'a', title: 'A', kind: 'project', body: 'a' }, tiny)
+    await writeMemory(memory, { id: 'b', title: 'B', kind: 'project', body: 'b' }, tiny)
+    await assert.rejects(() => consolidateMemories(memory, {
+      ids: ['a', 'b'], into: 'very-long-new-id', title: 'Long merged title goes here', kind: 'project', body: 'merged',
+    }, tiny), /would overflow/)
+    assert.deepEqual((await loadRecords(memory.root)).map((record) => record.id).sort(), ['a', 'b'])
+  })
+})
+
+describe('near-duplicate hints', () => {
+  it('recognizes similar titles and shared tags without flagging unrelated memories', () => {
+    const records = [
+      { id: 'deploy-proxy', title: 'Deploy uses the corporate proxy for GitHub', tags: ['deploy', 'github'] },
+      { id: 'ship-proxy', title: 'Deploy uses corporate proxy for GitHub releases', tags: ['deploy', 'github'] },
+      { id: 'ui-colour', title: 'Editor theme uses warm colours', tags: ['ui', 'colour'] },
+    ]
+    assert.deepEqual(similarMemories(records, { id: 'new', title: 'Deploy uses the corporate proxy for GitHub', tags: ['deploy'] }).map((entry) => entry.id), ['deploy-proxy', 'ship-proxy'])
+    assert.deepEqual(similarMemories(records, { id: 'deploy-proxy', title: 'Deploy uses the corporate proxy for GitHub', tags: ['deploy', 'github'] }).some((entry) => entry.id === 'deploy-proxy'), false)
+    assert.deepEqual(similarMemories(records, { id: 'new', title: 'Database migration is irreversible', tags: ['database'] }), [])
+  })
+
+  it('returns a non-blocking hint from memory_write when a new id looks like an existing fact', async () => {
+    const repo = await fakeRepo()
+    const memory = await resolveMemoryRoot({ dshHome: await scratch(), cwd: repo })
+    const limits = { ...LIMITS, now: Date.parse('2026-12-01T00:00:00.000Z') }
+    await writeMemory(memory, { id: 'deploy-proxy', title: 'Deploy uses the corporate proxy for GitHub', kind: 'project', body: 'use the proxy', tags: ['deploy', 'github'] }, limits)
+    const result = await writeMemory(memory, { id: 'deploy-proxy-copy', title: 'Deploy uses corporate proxy for GitHub', kind: 'project', body: 'also use the proxy', tags: ['deploy', 'github'] }, limits)
+    assert.match(result, /Similar existing memories: deploy-proxy/)
+    assert.match(result, /memory_consolidate/)
+    const updated = await writeMemory(memory, { id: 'deploy-proxy', title: 'Deploy uses the corporate proxy for GitHub', kind: 'project', body: 'updated' }, limits)
+    assert.doesNotMatch(updated, /Similar existing memories/)
   })
 })

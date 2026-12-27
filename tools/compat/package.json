@@ -4,10 +4,12 @@
   "description": "Runs DSH's own plugin-compatibility evaluator against this plugin's manifest",
   "type": "module",
   "dependencies": {
-    "@deepseek-ai/dsh-app-boot": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-home-paths": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.2",
-    "@deepseek-ai/schemastery": "3.20.0"
+    "@deepseek-ai/dsh-app-boot": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-fs-exec-host": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "3.21.0"
   }
 }

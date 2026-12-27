@@ -19,7 +19,7 @@ DSH 已经会把**人写的**项目规则（`AGENTS.md` / `CLAUDE.md` 链）注�
 ## 安装
 
 ```powershell
-npx -y @deepseek-ai/dsh plugin --profile desktop add github:cczzyy-cn/dsh-project-memory#v0.9.0
+npx -y @deepseek-ai/dsh plugin --profile desktop add github:cczzyy-cn/dsh-project-memory#v0.11.0
 # 或本地开发（符号链接；改代码后在 Plugins 页重新开关该插件触发重载）：
 npx -y @deepseek-ai/dsh plugin --profile desktop add link:C:/path/to/dsh-project-memory
 ```
@@ -31,11 +31,56 @@ npx -y @deepseek-ai/dsh plugin --profile desktop add link:C:/path/to/dsh-project
 npx -y @deepseek-ai/dsh --profile desktop --dump-config   # 应出现 "# == dsh-project-memory" 配置层
 ```
 
-兼容性：插件面向 DSH **0.3.x**，权威声明是 `engines.dsh: "^0.3.0-rc.2"`。
+兼容性：插件面向 DSH **0.4.x**，权威声明是 `engines.dsh: "^0.4.0-rc.1"`。
 DSH 启动时只检查这个范围；没有 `engines.dsh` 时才会逐一比对 `peerDependencies` 里的
 `@deepseek-ai/dsh-*`。任一不满足就跳过整个 bundle，所以别把范围写成精确的
-`0.3.0-rc.2`。CI 的 `compatibility` job 用 DSH 自己的评估器（`tools/compat/check.mjs`）
-守住这条声明，当前验证的运行时是 `0.3.0-rc.2`。
+`0.4.0-rc.1`。CI 的 `compatibility` job 用 DSH 自己的评估器（`tools/compat/check.mjs`）
+守住这条声明，当前验证的运行时是 `0.4.0-rc.1`。
+
+## 0.11.0 更新（记忆质量、合并与远程 repo）
+
+- **索引更省**：`memory_write` 新增 `indexTitle`（≤60 字）作为常驻索引短标签；没有短标签的旧笔记
+  自动把标题截到 60 字以内。全局索引默认预算从 1024 提到 **1536 字节**。
+  `memory_stats` 会列出最长的 3 条索引，以及 stale / low-confidence 条目。
+- **来源与鲜度**：新增 `origin`（`user-confirmed` / `agent-observed`）、`confidence`
+  （`low` / `medium` / `high`）、可选 `reviewAfter` / `expiresAt`。到期、过期或被反馈为过时的条目
+  在索引里标 `[stale]`；低置信度标 `[low-confidence]`。召回正文、注入图例和浏览器面板都会显示这些
+  元数据；旧笔记读作 `origin: unknown`、`confidence: medium`，无需迁移。
+- **近重复提示**：`memory_write` 新建条目时若标题/标签与已有条目高度相似，会在结果里附带
+  `Similar existing memories: …`，提示复用已有 id 或走 `memory_consolidate`；不阻止合法的新事实。
+- **轻量召回反馈**：`memory_recall` 把命中次数、最近召回时间写入独立 `usage.json`，不打乱笔记文件。
+  排序仍以关键词覆盖与字段权重为主，只用小幅加成体现最近验证、最近命中、好评与差评。
+  新工具 `memory_feedback` 接受 `helpful` / `stale`：前者重新验证并清除 stale，后者在索引中打
+  `[stale]` 并降权；`memory_write` 重写同一条记忆也会清除 stale 标记。全局反馈仍需 `confirmGlobal: true`。
+- **新工具 `memory_consolidate`**：把两条以上同层记忆合并为一条，写入新记忆后把来源正文移入
+  `archive/` 并在 `notes/` 留墓碑；新记忆的 `supersedes` 记录被合并的 ids。索引预算不足会在写入前拒绝。
+- **会话回忆降噪**：`session_recall` 默认隐藏 `origin: subagent` / `delegationDepth > 0` 的子会话，
+  以及没有任何真实用户消息、只有助手输出的自动化会话。`includeAutomated: true` 可查看；这些无标题
+  会话用首条助手文本兜底命名。显式按 `id` 读大纲不受过滤影响。
+- **`storage: repo` 支持执行主机路由**：仓库存储的工具声明为 `host: 'bound'`；当会话选择远程执行主机时，
+  读写通过 `ctx.execHosts` / `ExecHostFiles` 在该主机执行，并使用映射后的沙箱策略。后台注入跟随
+  `workingDirectory` 投影，面板对 live Session 同样按选中的主机读写。执行主机依赖延迟加载，纯本地
+  `home` 模式不需要它。
+- **契约测试加强**：`tools/compat/contracts.mjs` 现在实际调用 `createUserMessage`、`defineTool`，并断言
+  `ExecHostFiles` 与 `remoteSandboxPolicy` 导出仍存在；单元/集成测试增至 199 个。
+
+## 0.10.0 更新（DSH 0.4 适配）
+
+- 兼容范围升级到 DSH 0.4：`engines.dsh` 与 `@deepseek-ai/dsh-*` peer 范围改为
+  `^0.4.0-rc.1`。
+- 按 DSH 0.4.0-rc.1 的公开源码与类型逐项核对：`createUserMessage` 的自定义来源、
+  `defineTool` / `tools.register`、`tools/result` 与 `agent/pre-step`、
+  `ctx.sessionQuery.readSurface()`（`{ session, events, ... }` 对象）、
+  `readTitleSnapshots()`、`ctx.fs` / `sandboxPolicy`、`ctx.agents` 及 `webServer` 路由的
+  签名均未破坏。
+- 已在桌面版 0.4.0-rc.1 实测热加载：记忆索引自动注入正常，`memory_stats`、
+  `memory_recall`、`session_recall`（列表与 readSurface 大纲）可用，客户端输入区的
+  「记忆」按钮正常显示。
+- 0.4 把会话内容搜索移到 `ctx.sessionSearch`、把工作区存储升到 v3；本插件不依赖这两条
+  被改动的接口，列表、标题和正文仍经 `ctx.sessionQuery` 获取，记忆范围仍按
+  `session.header.cwd` 解析。
+- `compatibility` CI 与 `tools/compat` 的 DSH 版本同步到 `0.4.0-rc.1`
+  （`@deepseek-ai/schemastery` 同步到 3.21.0）。
 
 ## 0.9.0 更新（DSH 0.3 适配）
 
@@ -72,7 +117,7 @@ DSH 启动时只检查这个范围；没有 `engines.dsh` 时才会逐一比对 
     scopeMaxBytes: 8192
     scopeNotesPerStep: 3
     globalEnabled: true
-    globalIndexMaxBytes: 1024
+    globalIndexMaxBytes: 1536
     projectRootMarkers: ['.git']
 ```
 
@@ -88,7 +133,7 @@ DSH 启动时只检查这个范围；没有 `engines.dsh` 时才会逐一比对 
 | `scopeMaxBytes` | `8192` | 单次 L1 作用域注入的预算（含约 200 字节框架开销） |
 | `scopeNotesPerStep` | `3` | 单步最多自动加载几条作用域正文 |
 | `globalEnabled` | `true` | 是否启用**全局记忆**层（见下）；关掉后不注入全局索引，工具也不再接受 `target: global` |
-| `globalIndexMaxBytes` | `1024` | 全局索引的**独立**预算；与 `indexMaxBytes` 互不挤占 |
+| `globalIndexMaxBytes` | `1536` | 全局索引的**独立**预算；与 `indexMaxBytes` 互不挤占 |
 | `projectRootMarkers` | `['.git']` | 标记项目根的目录项，与 `dsh-agent-instructions` 一致；只在 `identity: repository` 下生效 |
 
 ### 项目身份：仓库 or 目录
@@ -117,18 +162,22 @@ DSH 启动时只检查这个范围；没有 `engines.dsh` 时才会逐一比对 
 
 1. **切换 identity 不会迁移旧记忆**：key 变了，旧 store 还在磁盘上，但新会话看不到它。
    需要迁移就把旧 store 的 `notes/` 复制到新 key 的目录（`$DSH_HOME/projects/<新key>/memory/notes/`）。
-2. **身份取的是会话创建时的 cwd**（`session.header.cwd`）。之后由 Host 把会话切到别的目录，
-   记忆归属不会跟着变——这正好是“严格按工作区”的语义。
+2. **身份取当前生效的工作目录**：DSH 0.4 的 `workingDirectory.get(session)` 优先，缺省回退
+   `session.header.cwd`。本地切目录会改变后续的 repo 归属；远程会话按选中的执行主机与目录解析。
+   旧的 `home` 记忆仍按解析出的路径哈希保存，不会自动搬家。
 3. `storage: repo` 的位置也随身份走：`directory` 模式下是 `<工作区>/.dsh/memory`。
 
 ## 工具
 
 | 工具 | 用途 |
 |---|---|
-| `memory_write` | 写入/更新一条记忆（`id` 复用即更新，`created` 保留）；`target: "repo"`（默认）或 `"global"` |
-| `memory_recall` | 按词召回正文：查询按空白/标点拆词，中文按 2 字窗口匹配，按“命中词数 + 字段权重”排序；`id` 精确取一条；`preview: true` 只回命中片段；输出带**出处**（哪个会话写入的）；`target` 默认 `all`＝**同时搜仓库与全局**；**无参只给首页**（默认 5 条，`limit` 可调，硬上限 20），完整的清单是注入的那份索引 |
+| `memory_write` | 写入/更新一条记忆（`id` 复用即更新，`created` 保留）；支持 `indexTitle`、`origin`、`confidence`、`reviewAfter`、`expiresAt`；`target: "repo"`（默认）或 `"global"` |
+| `memory_recall` | 按词召回正文：查询按空白/标点拆词，中文按 2 字窗口匹配，按“命中词数 + 字段权重”排序，并用最近验证/命中/反馈作小幅加成；`id` 精确取一条；`preview: true` 只回命中片段；输出带**出处与来源/置信度**；`target` 默认 `all`＝**同时搜仓库与全局**；**无参只给首页**（默认 5 条，`limit` 可调，硬上限 20） |
 | `memory_forget` | 退休一条记忆：正文存入 `archive/`，原笔记就地标记为墓碑（见下）；`target` 默认 `repo` |
-| `memory_stats` | 查看仓库/全局两层的记忆数、索引字节预算使用率与不读入索引的条目，用于决定合并或遗忘 |
+| `memory_stats` | 查看仓库/全局两层的记忆数、索引字节预算使用率、未入索引条目、stale / low-confidence 条目与最长的 3 条索引行，用于决定压缩、合并或遗忘 |
+| `memory_feedback` | 记下召回是否有用：`rating: "helpful"` 重新验证并清 stale；`rating: "stale"` 标 `[stale]` 并降权。全局目标需 `confirmGlobal: true` |
+| `memory_consolidate` | 合并两条以上同层记忆：`ids`、`into`、`title`、`body`、`kind` 等；新记忆写好后把来源移入 `archive/` 并留墓碑，`supersedes` 记录来源 ids |
+| `session_recall` | 列出/读取本仓库历史会话；默认过滤子会话与无真实用户消息的自动化会话，`includeAutomated: true` 可包含 |
 
 `memory_write` 写 `target: "global"` 时必须先征得用户确认，再带 `confirmGlobal: true` 重试。
 标题、正文或标签里出现常见凭据形状（私钥、API key、GitHub/Slack token 等）会被拒绝；
@@ -146,6 +195,21 @@ id 与标签的命中权重高于标题，标题又高于正文。所以不需�
 - `reference` — 外部信息在哪（issue 跟踪器、看板）
 - `pitfall` — **真踩过的坑 + 解决它的方法**，通常配 `target: "global"`；正文按「现象 / 方法 / 验证」三段写
 
+### 来源、置信度、鲜度与反馈
+
+- `origin`：`user-confirmed`（只有用户明确确认时才用）或 `agent-observed`（默认）。旧笔记缺省读作
+  `unknown`，不会自动升格。
+- `confidence`：`low` / `medium` / `high`；缺省 `user-confirmed` 为 high，其余 medium。低置信度在索引中显式
+  标 `[low-confidence]`，提示模型先核实。`origin` / `confidence` 是模型写入的声明，不是安全认证，
+  不能替代外部事实验证。
+- `reviewAfter` / `expiresAt`：可选 ISO 日期/时间。到达 `reviewAfter` 或超过 `expiresAt` 后，索引自动标
+  `[stale]`；`memory_feedback` 的 stale 反馈也打同一标记。重写该条（`memory_write` / `memory_consolidate`）
+  或标 helpful 会清除反馈 stale；时间型 stale 需要写新的 `reviewAfter` / `expiresAt` 才会解除。
+- **usage.json**：与 `notes/` 同级的派生 sidecar，记录 `recallCount`、`lastRecalledAt`、`lastVerifiedAt`、
+  `helpfulCount`、`staleReports`、`flaggedStale` 等。召回计数是 best-effort：只读会话仍能正常读取，
+  只是不持久化计数。排序加成上限约 +19 / −33，关键词覆盖与字段权重仍是主排序。
+- **升级兼容**：没有新字段的旧笔记无需迁移；`serializeNote` 只在非空时写新字段。
+
 ## 全局记忆（agent 级，跨仓库）
 
 有些知识不属于任何一个仓库：一条会把 SSH 挂死的命令形态、一个骗了人一小时的默认值、
@@ -156,15 +220,16 @@ id 与标签的命中权重高于标题，标题又高于正文。所以不需�
 | 位置 | `$DSH_HOME/projects/<key>/memory/` | **`$DSH_HOME/memory/`** |
 | 作用域 | 本仓库（含其 worktree） | **每个仓库** |
 | 写入 | `memory_write` 默认 | `memory_write` + `target: "global"`（经用户确认 + `confirmGlobal: true`） |
-| 常驻注入 | 索引（`indexMaxBytes`） | 索引（**独立** `globalIndexMaxBytes`，默认 1 KB） |
+| 常驻注入 | 索引（`indexMaxBytes`） | 索引（**独立** `globalIndexMaxBytes`，默认 1.5 KB） |
 | 召回 | `memory_recall` | 同一个工具，默认**两层一起搜**，命中分节显示 |
 
 设计取舍：
 
 - **默认写 `repo`，全局必须显式。** 项目细节不该因为一次顺手而漏进跨仓库记忆；
   反过来召回默认两层一起搜，因为「这事我是不是在别处踩过」是常态。
-- **全局索引有自己的预算**，不会被仓库索引挤掉，也挤不掉它——两层都是固定成本，
-  而且这一层在**每个项目**里都要付，所以默认只给 1 KB。
+- **全局索引有自己的预算**，不会被仓库索引挤掉，也挤不掉它——两层都是固定成本。
+  实测 5 条全局记忆曾占 876/1024 B（85.5%），所以默认放宽到 1536 B，并用 `indexTitle`
+  与标题自动截断控制单行成本。
 - **全局记忆不参与 L1（按路径自动加载正文）**：作用域是按仓库相对路径算的，
   对一条跨仓库的知识没有意义。它在索引里、也能被 `memory_recall` 主动读到。
 - **两层可以同名**：`id` 在各自层内唯一，所以 `memory_forget` 要求 `target` 说清退哪一层
@@ -180,6 +245,7 @@ $DSH_HOME/memory/                            # global 层：一份，所有仓�
 ├── notes/
 │   └── <id>.md        # 一条记忆 = 一个文件（真源，可手改、可 diff）
 ├── archive/           # memory_forget 的归档目标
+├── usage.json         # 召回次数/最近验证/反馈等派生信号（非真源）
 └── journal/
     └── 2026-10.jsonl  # 审计流水，永不注入
 ```
@@ -205,6 +271,9 @@ $DSH_HOME/memory/                            # global 层：一份，所有仓�
 - **没有日期**：面板与每条召回结果里都有，索引里的日期是最不 actionable 的一栏。
 - **tags 最多 2 个**（`INDEX_TAGS_MAX`）：tags 是"该怎么搜"的提示，两个和八个一样管用；
   其余的仍在笔记里、仍可被 `memory_recall` 搜到。
+- **短标签**：`indexTitle` 可选、上限 60 字符；没有时把 `title` 截到 60 字符并以 `…` 结尾。
+  只有 stale / low-confidence 时才追加 `[stale]` / `[low-confidence]` 标记，普通行不变。
+  `memory_stats` 会列出最长 3 行，方便先压缩最贵的条目。
 
 实测（真实记忆库）：每行 **209 → 132 字节（省 37%）**，4 KB 预算下容量从 19 条涨到 **30 条**；
 仓库层 236 → 144 字节，容量 17 → 28 条。压缩只改渲染，`notes/` 里的正文一字未动。
@@ -227,8 +296,12 @@ $DSH_HOME/memory/                            # global 层：一份，所有仓�
 面板触发的 repo 归档在能找到 live Session 时使用该会话的策略。
 
 `storage: home` 的记忆是宿主应用状态，工具声明为 `host: 'independent'`，因此在远程执行主机
-的会话里也能读写；`storage: repo` 目前仍是本地执行世界路径，远程执行主机上的 repo 模式
-尚未支持（会按本地工具语义失败）。
+的会话里也能读写。`storage: repo` 的工具声明为 `host: 'bound'`：本地会话继续走 `ctx.fs`；
+会话选中执行主机时通过 `ctx.execHosts` 的 `ExecHostFiles` 在该主机读写，并把 `sandboxPolicy`
+映射到那台主机的目录。执行主机文件系统按需加载，旧组合没有 `execHosts` 时不影响本地模式。
+注入跟随 `workingDirectory.host(session)`；live Session 的浏览器面板也走同一主机。已知限制：
+远端 `.git` 若是指向主仓库的 worktree 文件，暂不解析其 `gitdir:`；已关闭的远端会话没有 live
+host 投影，面板只能回退到记录的本地路径（此时建议用 `home` 或重新打开会话）。
 
 若 `storage: repo` 但组合里**没有挂载 `ctx.fs`**，插件会**拒绝写入**并给出明确错误，
 而不是退回宿主机文件系统静默绕过沙箱（读取仍可用，所以召回与注入不受影响）。
@@ -319,9 +392,12 @@ step 3  read src/api/route.ts 再次      ← touch 相同，digest 已记 → �
 「上次我们在做什么」不该靠记性。插件把**本仓库最近的会话**常驻注入（默认 5 条 / 600 字节），
 并提供只读工具 `session_recall`。
 
+- **默认降噪**：隐藏 `header.origin === 'subagent'` 或 `delegationDepth > 0` 的子会话，以及没有
+  真实用户消息、只有助手输出的自动化会话。`session_recall({ includeAutomated: true })` 可包含它们，
+  无标题时用首条助手文本兜底命名；显式按 `id` 读大纲不受过滤影响。
 - **列表、正文与标题都来自 DSH 自己的 `ctx.sessionQuery`**（base 已挂载
   `session-query-sqlite`），插件不再直接读取 `$DSH_HOME` 下的会话缓存或 Zstd 日志。
-  `readTitleSnapshots()` 在 0.3 的成功条目是
+  `readTitleSnapshots()` 在 0.3/0.4 的成功条目是
   `{ sessionId, status: 'fulfilled', value: { session, title } }`，旧版平铺形状也兼容。
   该服务不在的组合 → 功能自动关闭，其余部分照常工作。
 - **无标题时的兜底**：用 `readSurface()` 读第一条真实用户消息派生标签（DSH 自己的
@@ -343,7 +419,7 @@ step 3  read src/api/route.ts 再次      ← touch 相同，digest 已记 → �
 2. **`assistant/message` 的消息在 `data.message` 下**（`user/message` 直接在 `data`）；
    大纲代码同时兼容旧的平铺形状。
 3. **失败是逐条的，不抛异常。** `readTitleSnapshots` 的条目可能是
-   `{ sessionId, status: 'rejected', reason }`；成功条目在 0.3 是
+    `{ sessionId, status: 'rejected', reason }`；成功条目在 0.3/0.4 是
    `{ sessionId, status: 'fulfilled', value: { session, title } }`（旧版本是平铺的
    `{ session, title }`，代码也继续兼容）。静默跳过会让所有会话显示成"无标题"且毫无线索——
    这个坑我踩了一次，现在拒绝原因会显示在工具输出里。
@@ -365,6 +441,9 @@ step 3  read src/api/route.ts 再次      ← touch 相同，digest 已记 → �
    `sk-` API key、Bearer token 等），命中即报错；记忆只能记录凭据在哪里，不能记录凭据本身。
 7. **全局写入需确认** — `target: "global"` 必须由用户确认后带 `confirmGlobal: true` 才写入，
    避免一条项目内的细节无意间变成所有仓库共享的记忆。
+8. **来源与鲜度标记** — `origin` / `confidence` 让低可信内容显式带 `[low-confidence]`，
+   `reviewAfter` / `expiresAt` / `memory_feedback` 让过时内容带 `[stale]`；提示模型先验证。
+   这些是提示性元数据，不是权限边界：所有记忆仍按不可信文本转义并只作 guidance 注入。
 
 ## 已知限制
 
@@ -384,9 +463,11 @@ step 3  read src/api/route.ts 再次      ← touch 相同，digest 已记 → �
   一个 scope 为 `src/api/**` 的记忆，模型仍可以用 `memory_recall` 主动读到它。
 - **`scopeMaxBytes` 需要大于框架开销**（约 200 字节）。小于该值时正文会被标为
   `[body omitted: raise scopeMaxBytes…]`——框架永远完整，不会产生空注入。
-- **`storage: repo` 在远程执行主机会话中尚不支持**：工具目前只按本地执行世界写入，
-  `host` 也未声明为 `independent`；`storage: home` 的工具已声明 `host: 'independent'`，
-  可在远程会话中读写宿主记忆。
+- **远程 `storage: repo` 的边界**：工具与 live 面板经 `execHosts` 路由；但远端 linked worktree 的
+  `.git` 文件指针暂不解析，会按 worktree 自身目录建 key；已关闭的远端会话没有 live host 投影，
+  面板不做远程读取。需要这些场景时优先用 `home`，或重新打开对应会话面板。
+- **召回计数是 best-effort**：只读 `repo` 会话可以正常召回，但 `usage.json` 写不进去，计数与反馈
+  不会持久化；`memory_feedback` 在写不进 sidecar 时会明确报错。
 - **面板归档的沙箱策略**：能找到 live Session 时使用该会话的 `sandboxPolicy`；找不到时
   交给 `ctx.fs` 后端按部署默认策略处理（`read-only` 仍会被拒绝，`danger-full-access` 则放行）。
 
@@ -394,7 +475,7 @@ step 3  read src/api/route.ts 再次      ← touch 相同，digest 已记 → �
 
 ```powershell
 node --test test/host-logic.test.mjs test/store.test.mjs test/sessions.test.mjs
-# 182 个用例，纯 Node，无需安装依赖，也无需启动 DSH
+# 199 个用例，纯 Node，无需安装依赖，也无需启动 DSH
 ```
 
 CI（`.github/workflows/ci.yml`）跑三件事：
@@ -403,7 +484,9 @@ CI（`.github/workflows/ci.yml`）跑三件事：
 - `compatibility` job：用 DSH **自己的评估器**检查这份 `package.json`。`tools/compat/`
   是一个独立的小包，安装 `@deepseek-ai/dsh-app-boot`（DSH 从它读运行时版本）与插件实际
   import 的 DSH 包：`check.mjs` 调用 `evaluatePluginCompatibility` 断言范围通过，
-  `contracts.mjs` 断言这些包仍导出插件调用的函数。本地复现：
+  `contracts.mjs` 实际调用 `createUserMessage` / `defineTool` 验证自定义来源、host 模式与输出渲染，
+  并断言 `ExecHostFiles`、`remoteSandboxPolicy` 等导出存在。`workflow_dispatch` 的 `dsh_version`
+  输入可让 CI 用新的 rc 重装同一组 DSH 包做预检，不必先改工作流。本地复现：
 
 ```powershell
 npm --prefix tools/compat install --no-package-lock
